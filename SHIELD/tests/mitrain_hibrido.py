@@ -1,0 +1,163 @@
+import os
+import shutil
+import json
+from SHIELD.SHIELD import shield, xshield, saliencyguided, saliencymixup, xshield_on_features, rshield_on_features
+from SHIELD.procedures import procedures
+from SHIELD.procedures.cargar_datos import get_datosTFM
+import torch
+import torch.nn.functional as F
+from torch.utils.data.dataloader import DataLoader
+from torch.utils.tensorboard.writer import SummaryWriter
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+from torch.utils.data import random_split
+from SHIELD.tests.parser import arg_parser
+
+from ReVel.perturbations import get_perturbation
+from ReVel.load_data import load_data
+
+# ESTE ARCHIVO ESTÁ BASADO EN train.py pero únicamente para mi dataset
+
+n_classes = 14 
+
+if torch.cuda.is_available():
+    torch.set_num_threads(4)
+else:
+    torch.set_num_threads(2)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+print(f"Using device: {device}")
+print(f"CUDA available? {torch.cuda.is_available()}")
+print(f"Number of GPUs: {torch.cuda.device_count()}")
+#print(f"Current GPU: {torch.cuda.current_device()}")
+#print(f"GPU name: {torch.cuda.get_device_name(torch.cuda.current_device())}")
+
+if __name__ == "__main__":
+    args_parser = arg_parser()
+
+    args = args_parser.parse_args()
+
+    classifier = procedures.classifier(args.pretrained_model, n_classes)
+    classifier.to(device)
+
+    saliency_guided = "SaliencyGuided" if args.saliencyguided else ("SaliencyMixup" if args.saliencymixup else "Baseline")
+
+    configuration = "HSHIELD"
+
+    config_name = f"HSHIELD_{args.xmulti}_{args.fxmulti}"
+    
+    save_model_dir = f"results/TFMdataset/{config_name}"
+
+    if args.force:
+        shutil.rmtree(save_model_dir, ignore_errors=True)
+    else:
+        # Si no existe el directorio, lo creo
+        if not os.path.exists(save_model_dir):
+            os.makedirs(save_model_dir)
+        else:
+            event_accum = EventAccumulator(save_model_dir)
+            event_accum.Reload()
+
+            # Abro el tensorboard y compruebo si hay Test/Accuracy. Si lo hay, no hago nada. Si no, lo hago.
+            if "Test/Accuracy" in event_accum.Tags()["scalars"] and "Test/Loss" in event_accum.Tags()["scalars"]:
+                print("Acc: " + event_accum.Scalars("Test/Accuracy")[-1].value)
+                print("Loss: " + event_accum.Scalars("Test/Loss")[-1].value)
+                raise ValueError("Model already tested: " + save_model_dir)
+
+    # transform = procedures.data_augmentation(args)
+
+    perturbation = get_perturbation(
+        name="square",
+        dim=9,
+        num_classes=n_classes,
+        final_size=(224, 224),
+        kernel=150.0,
+        max_dist=20,
+        ratio=0.5,
+    )
+    Train = get_datosTFM(
+        perturbation=perturbation, train=True, dir="./datosTFM/"
+    )
+    Train, Val = random_split(
+        Train, [int(len(Train) * 0.9), len(Train) - int(len(Train) * 0.9)]
+    )
+    TrainLoader = DataLoader(Train, batch_size=args.batch_size, shuffle=True)
+    ValLoader = DataLoader(Val, batch_size=2, shuffle=False)
+
+    def loss_f(ypred, y_label):
+        return F.cross_entropy(ypred, torch.argmax(y_label, 1))
+
+    optimizer = torch.optim.AdamW(
+        classifier.parameters(), lr=args.lr, weight_decay=0.01, amsgrad=True
+    )
+    
+    #epochs = 80
+    epochs = 24
+    if not os.path.exists(f"results/TFMdataset/"):
+        os.makedirs(f"results/TFMdataset/")
+    if os.path.exists(f"results/TFMdataset/{config_name}"):
+        shutil.rmtree(f"results/TFMdataset/{config_name}")
+
+    if not os.path.exists(f"results/TFMdataset/{config_name}"):
+        os.makedirs(f"results/TFMdataset/{config_name}")
+    best_loss = float("inf")
+
+    writer = SummaryWriter(log_dir=f"results/TFMdataset/{config_name}")
+    dumped = json.dumps(vars(args), indent=4)
+
+    writer.add_text("config", dumped)
+    with open(f"results/TFMdataset/{config_name}/config.json", "w") as f:
+        f.write(dumped)
+    best_loss = torch.inf
+
+    for epoch in range(epochs):
+        print(f"Epoch :{epoch+1}, {(epoch+1)/epochs*100:.2f}%")
+        train_loss, train_acc, train_reg = procedures.train_step(
+            ds_loader=TrainLoader,
+            model=classifier,
+            optimizer=optimizer,
+            loss_f=loss_f,
+            reg_f=lambda x,y:args.fxmulti*xshield_on_features(model=x,input=y,percentage=77,device=device) + args.xmulti*xshield(model=x,input=y,percentage=12,device=device), 
+            device=device,
+            # TODO 
+            grad_update = -1,
+        )
+        writer.add_scalar("Train/Accuracy", train_acc, epoch)
+        writer.add_scalar("Train/Loss", train_loss, epoch)
+        writer.add_scalar("Train/Regularization", train_reg, epoch)
+
+        val_loss, val_acc, val_reg = procedures.validation_step(
+            ds_loader=ValLoader,
+            model=classifier,
+            loss_f=loss_f,
+            reg_f=lambda x,y:args.fxmulti*xshield_on_features(model=x,input=y,percentage=77,device=device) + args.xmulti*xshield(model=x,input=y,percentage=12,device=device), 
+            device=device,
+        )
+        writer.add_scalar("Val/Accuracy", val_acc, epoch)
+        writer.add_scalar("Val/Loss", val_loss, epoch)
+        writer.add_scalar("Val/Regularization", val_reg, epoch)
+        if val_loss + val_reg < best_loss:
+            best_loss = val_loss + val_reg
+            torch.save(classifier.state_dict(), save_model_dir+"/model.pt")
+            print("Saved model")
+
+    classifier.load_state_dict(
+        torch.load(save_model_dir + "/model.pt", map_location=device)
+    )
+
+    test = get_datosTFM(
+        perturbation=perturbation, train=False, dir="./datosTFM/"
+    )
+    TestLoader = DataLoader(test, batch_size=args.batch_size, shuffle=False)
+    test_loss, test_acc, test_reg = procedures.validation_step(
+        ds_loader=TestLoader, model=classifier, loss_f=loss_f, 
+        reg_f=lambda x,y:args.fxmulti*xshield_on_features(model=x,input=y,percentage=77,device=device) + args.xmulti*xshield(model=x,input=y,percentage=12,device=device), 
+        device=device
+    )
+
+    writer.add_scalar("Test/Loss", test_loss, 0)
+    writer.add_scalar("Test/Accuracy", test_acc, 0)
+    writer.add_scalar("Test/Regularization", test_reg, 0)
+    writer.close()
+
+
